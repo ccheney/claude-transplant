@@ -12554,3 +12554,87 @@ test('native string-size errors during final verification become scoped parser l
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
 })
+
+test('--from ignores hidden empty stray folders while still selecting non-empty strays', async () => {
+  const h = await home()
+  const sid = id(942)
+  await mkdir(path.join(h.paths.records, h.acct.P, h.org.Z), { recursive: true })
+  await mkdir(path.join(h.paths.records, h.acct.Q, h.org.T), { recursive: true })
+  await mkdir(h.paths.state, { recursive: true })
+  await writeFile(path.join(h.paths.state, 'logins.json'), JSON.stringify({ emails: { [h.acct.Q]: 'q@example.com' }, orgs: { [h.org.Q]: 'Personal' },
+    members: { [h.acct.Q]: { orgs: [h.org.Q], at: 1 }, [h.acct.T]: { orgs: [id(940)], at: 1 } } }))
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  await h.write(sid, [entry('user', 2, null, sid)])
+  await writeFile(path.join(h.paths.records, h.acct.Q, h.org.T, `local_${sid}.json`), JSON.stringify({ sessionId: `local_${sid}`, cliSessionId: sid, cwd: '/tmp/fixture', title: 'Left behind', isArchived: false }))
+
+  const dry = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.Z, '--json'])
+  assert.equal(dry.code, 0, dry.stderr)
+  assert.equal(lines(dry.stdout).at(-1).planned, 1)
+
+  const straySource = await cli(h.root, ['--dry-run', '--from', `${h.acct.Q} ${h.org.T}`, '--to', h.acct.Z, '--json'])
+  assert.equal(straySource.code, 0, straySource.stderr)
+  assert.equal(lines(straySource.stdout).at(-1).planned, 1)
+
+  const emptyStray = await cli(h.root, ['--dry-run', '--from', `${h.acct.P} ${h.org.Z}`, '--to', h.acct.Z, '--json'])
+  assert.notEqual(emptyStray.code, 0)
+  assert.match(JSON.parse(emptyStray.stdout).reason, /matches no account/)
+})
+
+test('stale localStopped with zero unmoved sessions does not block new moves and partial banners report Move stopped', async () => {
+  const h = await home()
+  const extra = id(943)
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  const all = await accounts(h.paths), from = all.find(row => row.account === h.acct.P), to = all.find(row => row.account === h.acct.Z)
+  const moved = await executeMove([from], to, h.paths, { processes: [] })
+  const receipt = JSON.parse(await readFile(moved.file, 'utf8'))
+
+  await h.write(extra, [entry('user', 2, null, extra)])
+  await h.record('P', extra, rehomeRecord({ title: 'Stuck session' }))
+  receipt.localStopped = true
+  receipt.failed = [{ id: extra, title: 'Stuck session', error: 'Local bridge metadata: transcript changed',
+    sources: [{ account: h.acct.P, org: h.org.P, label: from.label, id: extra, sessionId: `local_${extra}`, file: path.join(h.dir('P'), `local_${extra}.json`), title: 'Stuck session' }] }]
+  await writeFile(moved.file, JSON.stringify(receipt))
+
+  const blocked = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.Z])
+  assert.notEqual(blocked.code, 0)
+  assert.match(blocked.stdout, /pending\s+Move stopped \|/)
+  assert.doesNotMatch(blocked.stdout, /Cloud checks/)
+
+  receipt.failed = []
+  await writeFile(moved.file, JSON.stringify(receipt))
+
+  assert.equal((await sweep(h.paths, { processes: [] })).complete, true)
+  assert.equal((await finishWorkflow(h.paths, { processes: [] })).nothing, true)
+  assert.equal((await keepLocal(h.paths)).nothing, true)
+  const unblocked = await cli(h.root, ['--dry-run', '--from', h.acct.P, '--to', h.acct.Z, '--json'])
+  assert.equal(unblocked.code, 0, unblocked.stderr)
+  assert.equal(lines(unblocked.stdout).at(-1).planned, 1)
+})
+
+test('Keep local tolerates a worktree session returned to originCwd while keeping Undo strict', async () => {
+  const h = await home()
+  const originCwd = '/tmp/worktree-repo'
+  const worktreeCwd = `${originCwd}/.claude/worktrees/feature-123`
+  const worktreeDir = path.join(h.paths.pool, worktreeCwd.replace(/[^a-zA-Z0-9-]/g, '-'))
+  const originDir = path.join(h.paths.pool, originCwd.replace(/[^a-zA-Z0-9-]/g, '-'))
+  await mkdir(path.join(worktreeDir, SOURCE), { recursive: true })
+  await writeFile(path.join(worktreeDir, `${SOURCE}.jsonl`), `${JSON.stringify(entry('user', 1, null, SOURCE))}\n`)
+  await writeFile(path.join(worktreeDir, SOURCE, 'meta.txt'), 'sidecar\n')
+  await h.record('T', SOURCE, rehomeRecord({ cwd: worktreeCwd, originCwd }))
+  const all = await accounts(h.paths), from = all.find(row => row.account === h.acct.T), to = all.find(row => row.account === h.acct.Z)
+  const moved = await moveWithPending(h, [from], to)
+  const row = moved.receipt.sessions[0]
+
+  await mkdir(originDir, { recursive: true })
+  await rename(path.join(worktreeDir, `${SOURCE}.jsonl`), path.join(originDir, `${SOURCE}.jsonl`))
+  await rename(path.join(worktreeDir, SOURCE), path.join(originDir, SOURCE))
+  await writeFile(row.record, JSON.stringify({ ...JSON.parse(await readFile(row.record, 'utf8')), cwd: originCwd, originCwd }))
+
+  const kept = await keepLocal(h.paths)
+  assert.equal(kept.ok, true, JSON.stringify(kept.refused))
+  assert.equal(kept.cancelled, 1)
+  assert.ok((await undo(h.paths, { processes: [] })).changed.some(value => /desktop record|transcript/.test(value)))
+})
+
